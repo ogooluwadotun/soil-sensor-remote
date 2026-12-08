@@ -1,21 +1,20 @@
+#include <Arduino.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 
 // === CONFIGURATION ===
-uint8_t sensorMAC[] = {0xF4, 0x2D, 0xC9, 0x71, 0x74, 0xFC}; // Replace with Sensor Node MAC
+uint8_t sensorMAC[] = {0xF4, 0x2D, 0xC9, 0x71, 0x74, 0xFC};
 const char* WIFI_SSID = "TECNO SPARK 10 5G";
 const char* WIFI_PASS = "99999999";
-
-// Your Firebase RTDB URL (NO trailing slash!)
 const char* FIREBASE_URL = "https://soil-sensor-2725e-default-rtdb.firebaseio.com";
 
-#define BTN_UP     32
-#define BTN_DOWN   33
-#define BTN_SCAN   14
+#define BTN_PAGE   32   // Single button: cycles 1 -> 2 -> 3 -> 1
+#define BTN_SCAN   14   // Instant scan button
 #define LED_GREEN  25
 #define LED_RED    26
 #define BUZZER_PIN 27
@@ -90,7 +89,7 @@ void updateLCD() {
     lcd.setCursor(0, 0); lcd.print("  SOILSENSE REMOTE  ");
     lcd.setCursor(0, 1); lcd.print("Waiting for node... ");
     lcd.setCursor(0, 2); lcd.print("WiFi: Connected     ");
-    lcd.setCursor(0, 3); lcd.print("DB:   Firebase RTDB ");
+    lcd.setCursor(0, 3); lcd.printf("Ch:%d  Firebase RTDB", WiFi.channel());
     return;
   }
 
@@ -117,8 +116,10 @@ void updateLCD() {
 
 void pushToFirebase() {
   if (WiFi.status() != WL_CONNECTED) return;
+  WiFiClientSecure client;
+  client.setInsecure();
   HTTPClient http;
-  http.begin(String(FIREBASE_URL) + "/soil.json");
+  http.begin(client, String(FIREBASE_URL) + "/soil.json");
   http.addHeader("Content-Type", "application/json");
 
   String json = "{";
@@ -141,16 +142,17 @@ void pushToFirebase() {
 
 void checkFirebaseScanCommand() {
   if (WiFi.status() != WL_CONNECTED) return;
+  WiFiClientSecure client;
+  client.setInsecure();
   HTTPClient http;
-  http.begin(String(FIREBASE_URL) + "/command/scan.json");
+  http.begin(client, String(FIREBASE_URL) + "/command/scan.json");
   int code = http.GET();
   if (code == 200) {
     String payload = http.getString();
     if (payload == "true") {
       http.end();
-      // Reset flag to false, then trigger scan
       HTTPClient resetHttp;
-      resetHttp.begin(String(FIREBASE_URL) + "/command/scan.json");
+      resetHttp.begin(client, String(FIREBASE_URL) + "/command/scan.json");
       resetHttp.PUT("false");
       resetHttp.end();
       triggerRemoteScan();
@@ -176,8 +178,7 @@ void OnDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len) {
 
 void setup() {
   Serial.begin(115200);
-  pinMode(BTN_UP, INPUT_PULLUP);
-  pinMode(BTN_DOWN, INPUT_PULLUP);
+  pinMode(BTN_PAGE, INPUT_PULLUP);
   pinMode(BTN_SCAN, INPUT_PULLUP);
   pinMode(LED_GREEN, OUTPUT);
   pinMode(LED_RED, OUTPUT);
@@ -204,7 +205,7 @@ void setup() {
 
   esp_now_peer_info_t peerInfo = {};
   memcpy(peerInfo.peer_addr, sensorMAC, 6);
-  peerInfo.channel = WiFi.channel();
+  peerInfo.channel = 0; // Automatically uses active Wi-Fi channel
   peerInfo.encrypt = false;
   esp_now_add_peer(&peerInfo);
 
@@ -219,24 +220,21 @@ void loop() {
     pushToFirebase();
   }
 
-  // Check if website clicked "Scan Soil" every 2.5 seconds
   if (millis() - lastFirebaseCheck > 2500) {
     lastFirebaseCheck = millis();
     checkFirebaseScanCommand();
   }
 
-  if (digitalRead(BTN_UP) == LOW && millis() - lastBtnPress > 250) {
-    lastBtnPress = millis();
-    currentPage = (currentPage - 1 + 3) % 3;
-    updateLCD();
-  }
-  if (digitalRead(BTN_DOWN) == LOW && millis() - lastBtnPress > 250) {
+  // Single Page Button: Cycles 1 -> 2 -> 3 -> 1
+  if (digitalRead(BTN_PAGE) == LOW && millis() - lastBtnPress > 250) {
     lastBtnPress = millis();
     currentPage = (currentPage + 1) % 3;
     updateLCD();
   }
+
+  // Instant Scan Button
   if (digitalRead(BTN_SCAN) == LOW && millis() - lastBtnPress > 400) {
     lastBtnPress = millis();
     triggerRemoteScan();
   }
-}
+} 
