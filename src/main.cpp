@@ -38,28 +38,30 @@ typedef struct __attribute__((packed)) {
 
 SoilPacket latestData = {0, 0, 0, 0, 0, 0, 0, false};
 bool hasReceivedAny = false;
-volatile bool needsUpdate = false;
+volatile bool needsLCDUpdate = false;
+volatile bool needsFirebasePush = false;
+volatile bool webScanRequested = false;
+
 int currentPage = 0;
 unsigned long lastBtnPress = 0;
-unsigned long lastFirebaseCheck = 0;
 
-String getSoilCondition() {
-  if (!latestData.valid) return "Sensor Error";
-  if (latestData.moisture < 15.0) return "Dry / Sandy";
-  if (latestData.moisture > 60.0) return "Waterlogged/Clay";
-  if (latestData.ec > 1500) return "Saline Loam";
+String getSoilCondition(const SoilPacket &d) {
+  if (!d.valid) return "Sensor Error";
+  if (d.moisture < 15.0) return "Dry / Sandy";
+  if (d.moisture > 60.0) return "Waterlogged/Clay";
+  if (d.ec > 1500) return "Saline Loam";
   return "Sandy Loam";
 }
 
-String getRecommendedCrops() {
-  if (!latestData.valid) return "None";
+String getRecommendedCrops(const SoilPacket &d) {
+  if (!d.valid) return "None";
   String crops = "";
-  float ph = latestData.ph;
-  uint16_t n = latestData.nitrogen, p = latestData.phosphorus, k = latestData.potassium;
+  float ph = d.ph;
+  uint16_t n = d.nitrogen, p = d.phosphorus, k = d.potassium;
 
   if (ph >= 5.5 && ph <= 7.5 && n >= 20 && p >= 15) crops += "Maize, ";
   if (ph >= 5.0 && ph <= 7.0 && k >= 40)            crops += "Cassava, ";
-  if (ph >= 5.5 && ph <= 7.0 && latestData.moisture >= 45) crops += "Rice, ";
+  if (ph >= 5.5 && ph <= 7.0 && d.moisture >= 45)   crops += "Rice, ";
   if (ph >= 5.5 && ph <= 7.5 && p >= 10)            crops += "Cowpea, ";
   if (ph >= 5.5 && ph <= 6.8 && n >= 25 && k >= 50) crops += "Yam, ";
   if (ph >= 5.8 && ph <= 7.0 && n >= 30 && p >= 20) crops += "Tomato, ";
@@ -105,8 +107,8 @@ void updateLCD() {
     lcd.setCursor(0, 3); lcd.printf("Temp:  %.1f C", latestData.temperature);
   } else {
     lcd.setCursor(0, 0); lcd.print("CROP ADVISORY  (3/3)");
-    lcd.setCursor(0, 1); lcd.print("Soil: " + getSoilCondition());
-    String crops = getRecommendedCrops();
+    lcd.setCursor(0, 1); lcd.print("Soil: " + getSoilCondition(latestData));
+    String crops = getRecommendedCrops(latestData);
     lcd.setCursor(0, 2); lcd.print(crops.substring(0, 20));
     if (crops.length() > 20) {
       lcd.setCursor(0, 3); lcd.print(crops.substring(20, 40));
@@ -114,25 +116,26 @@ void updateLCD() {
   }
 }
 
-void pushToFirebase() {
+void pushToFirebase(const SoilPacket &d) {
   if (WiFi.status() != WL_CONNECTED) return;
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
+  http.setTimeout(3000);
   http.begin(client, String(FIREBASE_URL) + "/soil.json");
   http.addHeader("Content-Type", "application/json");
 
   String json = "{";
-  json += "\"valid\":" + String(latestData.valid ? "true" : "false") + ",";
-  json += "\"nitrogen\":" + String(latestData.nitrogen) + ",";
-  json += "\"phosphorus\":" + String(latestData.phosphorus) + ",";
-  json += "\"potassium\":" + String(latestData.potassium) + ",";
-  json += "\"ph\":" + String(latestData.ph, 1) + ",";
-  json += "\"moisture\":" + String(latestData.moisture, 1) + ",";
-  json += "\"ec\":" + String(latestData.ec) + ",";
-  json += "\"temperature\":" + String(latestData.temperature, 1) + ",";
-  json += "\"soilType\":\"" + getSoilCondition() + "\",";
-  json += "\"crops\":\"" + getRecommendedCrops() + "\"";
+  json += "\"valid\":" + String(d.valid ? "true" : "false") + ",";
+  json += "\"nitrogen\":" + String(d.nitrogen) + ",";
+  json += "\"phosphorus\":" + String(d.phosphorus) + ",";
+  json += "\"potassium\":" + String(d.potassium) + ",";
+  json += "\"ph\":" + String(d.ph, 1) + ",";
+  json += "\"moisture\":" + String(d.moisture, 1) + ",";
+  json += "\"ec\":" + String(d.ec) + ",";
+  json += "\"temperature\":" + String(d.temperature, 1) + ",";
+  json += "\"soilType\":\"" + getSoilCondition(d) + "\",";
+  json += "\"crops\":\"" + getRecommendedCrops(d) + "\"";
   json += "}";
 
   int code = http.PUT(json);
@@ -145,6 +148,7 @@ void checkFirebaseScanCommand() {
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
+  http.setTimeout(3000);
   http.begin(client, String(FIREBASE_URL) + "/command/scan.json");
   int code = http.GET();
   if (code == 200) {
@@ -152,14 +156,34 @@ void checkFirebaseScanCommand() {
     if (payload == "true") {
       http.end();
       HTTPClient resetHttp;
+      resetHttp.setTimeout(3000);
       resetHttp.begin(client, String(FIREBASE_URL) + "/command/scan.json");
       resetHttp.PUT("false");
       resetHttp.end();
-      triggerRemoteScan();
+      webScanRequested = true; // Hand off to Core 1 for LCD/ESP-NOW
       return;
     }
   }
   http.end();
+}
+
+// Background task pinned to Core 0 — handles all slow HTTPS calls
+void firebaseTask(void *pvParameters) {
+  unsigned long lastCheck = 0;
+  for (;;) {
+    if (needsFirebasePush) {
+      needsFirebasePush = false;
+      SoilPacket snapshot = latestData;
+      pushToFirebase(snapshot);
+    }
+
+    if (millis() - lastCheck >= 5000) {
+      lastCheck = millis();
+      checkFirebaseScanCommand();
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
 }
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -172,7 +196,8 @@ void OnDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len) {
     hasReceivedAny = true;
     digitalWrite(LED_GREEN, latestData.valid ? HIGH : LOW);
     digitalWrite(LED_RED, latestData.valid ? LOW : HIGH);
-    needsUpdate = true;
+    needsLCDUpdate = true;
+    needsFirebasePush = true;
   }
 }
 
@@ -195,6 +220,7 @@ void setup() {
     delay(400);
     Serial.print(".");
   }
+  esp_wifi_set_ps(WIFI_PS_NONE); // Keep radio awake for snappy ESP-NOW
   Serial.printf("\nConnected! Wi-Fi Channel: %d\n", WiFi.channel());
 
   if (esp_now_init() != ESP_OK) {
@@ -205,24 +231,26 @@ void setup() {
 
   esp_now_peer_info_t peerInfo = {};
   memcpy(peerInfo.peer_addr, sensorMAC, 6);
-  peerInfo.channel = 0; // Automatically uses active Wi-Fi channel
+  peerInfo.channel = 0;
   peerInfo.encrypt = false;
   esp_now_add_peer(&peerInfo);
+
+  // Run Firebase on Core 0 with 8KB stack for TLS
+  xTaskCreatePinnedToCore(firebaseTask, "FirebaseTask", 8192, NULL, 1, NULL, 0);
 
   updateLCD();
   beep(100);
 }
 
 void loop() {
-  if (needsUpdate) {
-    needsUpdate = false;
+  if (needsLCDUpdate) {
+    needsLCDUpdate = false;
     updateLCD();
-    pushToFirebase();
   }
 
-  if (millis() - lastFirebaseCheck > 2500) {
-    lastFirebaseCheck = millis();
-    checkFirebaseScanCommand();
+  if (webScanRequested) {
+    webScanRequested = false;
+    triggerRemoteScan();
   }
 
   // Single Page Button: Cycles 1 -> 2 -> 3 -> 1
@@ -237,4 +265,4 @@ void loop() {
     lastBtnPress = millis();
     triggerRemoteScan();
   }
-} 
+}
